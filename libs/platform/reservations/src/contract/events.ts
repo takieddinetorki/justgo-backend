@@ -62,3 +62,33 @@ export interface ReservationChargedV1 {
   slotEnd: string;
   vehicleId: string | null;
 }
+
+export const RESERVATION_QUOTED = 'reservations.ReservationQuoted';
+/**
+ * A workshop answered a booking with a PRICE — the devis.
+ *
+ * Its own event rather than a field on the status change, because the
+ * consumer is different: `documents` issues the devis off this and
+ * nothing else, and should not have to re-derive "was there a price on
+ * that transition?" from a stream that also carries rejections and
+ * reschedules.
+ *
+ * `amountMinor` is TTC and INCLUDES `rushSurchargeMinor` when there is
+ * one. The surcharge is stated separately so the customer can see what
+ * their hurry cost, not so it can be added on top.
+ */
+export interface ReservationQuotedV1 {
+  reservationId: string;
+  clientAccountId: string;
+  supplierId: string;
+  amountMinor: number;
+  currency: string;
+  note: string | null;
+  expiresAt: string | null;
+  rushSurchargeMinor: number | null;
+  serviceTypeKey: string;
+  slotStart: string;
+  slotEnd: string;
+  vehicleId: string | null;
+  isRush: boolean;
+}

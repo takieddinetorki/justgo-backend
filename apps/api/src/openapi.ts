@@ -561,7 +561,36 @@ function schemas(): Record<string, unknown> {
         slotEnd: { type: 'string', format: 'date-time' },
         status: {
           type: 'string',
-          enum: ['pending', 'accepted', 'rejected', 'rescheduled', 'completed', 'cancelled'],
+          enum: [
+            'pending',
+            'quoted',
+            'accepted',
+            'rejected',
+            'declined',
+            'expired',
+            'rescheduled',
+            'completed',
+            'cancelled',
+          ],
+          description:
+            'FOUR ways a booking does not happen, kept apart on purpose: `rejected` the workshop said no, `declined` the customer refused the price, `expired` nobody answered the devis in time, `cancelled` the customer walked away before any price existed.',
+        },
+        quote: {
+          allOf: [ref('Devis')],
+          nullable: true,
+          description: 'The devis, once the workshop has sent one. Null before that, and null for a fixed-price service that never needs one.',
+        },
+        isRush: {
+          type: 'boolean',
+          description:
+            'The customer asked for it urgently. A REQUEST, not a price — the workshop decides what urgency is worth and puts it in the devis.',
+        },
+        halfDay: {
+          type: 'string',
+          enum: ['morning', 'afternoon'],
+          nullable: true,
+          description:
+            'What was asked for, when the booking was made that way. `slotStart`/`slotEnd` remain the authority on when the appointment is; this is here so the app can show "Matin" without reverse-engineering it from 08:00.',
         },
         note: { type: 'string', nullable: true },
         createdAt: { type: 'string', format: 'date-time' },
@@ -578,6 +607,28 @@ function schemas(): Record<string, unknown> {
           format: 'date-time',
           nullable: true,
           description: 'When the amount was stated, which can be after the completion.',
+        },
+      },
+    },
+    Devis: {
+      type: 'object',
+      description:
+        'What the workshop says the job will cost. `amountMinor` is TTC — the figure the customer agrees to — and the same number becomes the facture total if the job completes at the quoted price.',
+      properties: {
+        amountMinor: { type: 'integer', example: 450000 },
+        currency: { type: 'string', example: 'DZD' },
+        note: { type: 'string', nullable: true, description: 'What the workshop will do for the money.' },
+        quotedAt: { type: 'string', format: 'date-time' },
+        expiresAt: {
+          type: 'string',
+          format: 'date-time',
+          description: 'After this the booking sweeps to `expired` and the slot is freed.',
+        },
+        rushSurchargeMinor: {
+          type: 'integer',
+          nullable: true,
+          description:
+            'The part of the total that is the rush surcharge. **Included in** `amountMinor`, not added to it — it is stated separately so the customer can see what their hurry cost.',
         },
       },
     },
@@ -2848,13 +2899,37 @@ function enrich(doc: OpenAPIObject): void {
     parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer', maximum: 100 } }],
     responses: { ...ok(listOf('Reservation')), ...errors() },
   });
-  set('/v1/reservations', 'post', {
+  set('/v1/reservations/{id}/quote', 'post', {
     tags: ['Client · Fulfilment'],
-    summary: 'Book a slot',
+    summary: 'Answer the devis',
+    description:
+      'The workshop has quoted; this is the customer agreeing or refusing.\n\n' +
+      '`accept` confirms the booking **at the quoted price** and moves it to `accepted`. `decline` ends it as `declined` \u2014 deliberately distinct from cancelling, which is walking away before any price existed.\n\n' +
+      'A devis that has lapsed is **409 `QUOTE_EXPIRED`**, checked against the DATABASE clock rather than the sweep: the sweep runs every minute, so a just-lapsed offer can still read `quoted`, and accepting it would hold the workshop to a price it had already withdrawn.',
+    parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
     requestBody: body(
       {
         type: 'object',
-        required: ['supplierId', 'serviceTypeKey', 'slotStart', 'slotEnd'],
+        required: ['answer'],
+        properties: { answer: { type: 'string', enum: ['accept', 'decline'] } },
+      },
+      { answer: 'accept' },
+    ),
+    responses: { ...ok(ref('Reservation')), ...errors() },
+  });
+  set('/v1/reservations', 'post', {
+    tags: ['Client · Fulfilment'],
+    summary: 'Book a slot, or a half-day',
+    description:
+      '**Two ways to say WHEN, and exactly one of them per request.**\n\n' +
+      '`date` + `halfDay` is what a garage actually takes \u2014 nobody wants a 10:20 appointment for a brake job. It is resolved against that supplier\u2019s own published opening hours at the moment of booking (falling back to 08:00\u201312:00 / 13:00\u201317:00 when they have published none), and what gets stored is always an exact range.\n\n' +
+      '`slotStart` + `slotEnd` is the precise form, for a bay with one lift.\n\n' +
+      'Sending both, or half of either, is a **400**.\n\n' +
+      '`isRush` asks for it urgently. It is a REQUEST, not a price: the workshop decides what the hurry is worth and puts it in the devis. What comes back next depends on the service \u2014 a fixed-price one is accepted directly, a quoted one is answered with a devis you then accept or refuse at `POST /v1/reservations/{id}/quote`.',
+    requestBody: body(
+      {
+        type: 'object',
+        required: ['supplierId', 'serviceTypeKey'],
         properties: {
           supplierId: { type: 'string', format: 'uuid' },
           branchId: { type: 'string', format: 'uuid' },
@@ -2862,14 +2937,17 @@ function enrich(doc: OpenAPIObject): void {
           vehicleId: { type: 'string', format: 'uuid' },
           slotStart: { type: 'string', format: 'date-time' },
           slotEnd: { type: 'string', format: 'date-time' },
+          date: { type: 'string', format: 'date', example: '2026-12-09' },
+          halfDay: { type: 'string', enum: ['morning', 'afternoon'] },
           note: { type: 'string', maxLength: 500 },
+          isRush: { type: 'boolean' },
         },
       },
       {
         supplierId: '…',
-        serviceTypeKey: 'oil_change',
-        slotStart: '2026-10-20T09:00:00Z',
-        slotEnd: '2026-10-20T10:00:00Z',
+        serviceTypeKey: 'brake_service',
+        date: '2026-12-09',
+        halfDay: 'morning',
       },
     ),
     responses: { ...ok(ref('Reservation')), ...errors() },
@@ -3053,8 +3131,13 @@ function enrich(doc: OpenAPIObject): void {
   });
   set('/v1/supplier/reservations/{id}', 'patch', {
     tags: ['Supplier · Calendar'],
-    summary: 'Accept / reject / reschedule / complete / charge',
+    summary: 'Quote / accept / reject / reschedule / complete / charge',
     description:
+      '**THE DEVIS.** A service whose `pricing_model` is `quote` cannot be accepted bare — `accept` on one is **422 `QUOTE_REQUIRED`**. Answer with `action: "quote"` instead, carrying `amountMinor`, `currency` and `validForHours`; the booking moves to `quoted`, holds its slot, and waits for the customer. A **signed devis** (DEV- series) is issued within seconds and appears in the client\u2019s `GET /v1/documents`.\n\n' +
+      'A fixed-price service (`oil_change`) is accepted directly and never needs a devis.\n\n' +
+      '`amountMinor` is TTC. `rushSurchargeMinor` is the part of it you are charging for urgency \u2014 **included in** the total, not added to it, and refused if larger than it (`RUSH_EXCEEDS_TOTAL`). The customer asked for urgency with `isRush` at booking; what it costs is yours to decide, not the platform\u2019s.\n\n' +
+      '`validForHours` is 1\u2013720. A devis that never expires is a price you are held to for ever; a lapsed one sweeps to `expired` every minute and frees the slot.\n\n' +
+      'ONE DEVIS PER BOOKING. A revised price means rejecting and re-booking \u2014 that keeps the numbered series gapless and the document idempotent against a redelivered event.\n\n' +
       'A reschedule must carry both slotStart and slotEnd.\n\n' +
       '**Charging, and the facture.** Pass `amountMinor` + `currency` with `complete` to price the job in the same call, or send `action: "charge"` afterwards — the supplier app’s existing Terminer button never asked for money, so both routes exist and both end in the same facture. A charge above zero issues a sealed, numbered **facture** to the client within seconds (see `GET /v1/documents`).\n\n' +
       '`amountMinor: 0` is allowed and records a job done for nothing; it issues no facture, because a document for 0,00 is not one anybody needs.\n\n' +
@@ -3066,7 +3149,7 @@ function enrich(doc: OpenAPIObject): void {
         properties: {
           action: {
             type: 'string',
-            enum: ['accept', 'reject', 'reschedule', 'complete', 'charge'],
+            enum: ['accept', 'quote', 'reject', 'reschedule', 'complete', 'charge'],
           },
           reason: { type: 'string', maxLength: 500 },
           slotStart: { type: 'string', format: 'date-time' },
@@ -3075,12 +3158,30 @@ function enrich(doc: OpenAPIObject): void {
             type: 'integer',
             minimum: 0,
             example: 450000,
-            description: 'Integer minor units. Required with `charge`, optional with `complete`.',
+            description:
+              'Integer minor units, TTC. Required with `charge` and with `quote`, optional with `complete`.',
           },
           currency: { type: 'string', minLength: 3, maxLength: 3, example: 'DZD' },
+          quoteNote: {
+            type: 'string',
+            maxLength: 2000,
+            description: 'What you will do for the money. Printed on the devis.',
+          },
+          validForHours: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 720,
+            example: 48,
+            description: 'How long the offer stands. Required with `quote`.',
+          },
+          rushSurchargeMinor: {
+            type: 'integer',
+            minimum: 0,
+            description: 'The part of the total that is the rush surcharge. Included in it.',
+          },
         },
       },
-      { action: 'complete', amountMinor: 450000, currency: 'DZD' },
+      { action: 'quote', amountMinor: 450000, currency: 'DZD', validForHours: 48 },
     ),
     responses: { ...ok(ref('Reservation')), ...errors() },
   });

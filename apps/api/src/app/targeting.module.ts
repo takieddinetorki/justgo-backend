@@ -3,6 +3,7 @@ import {
   ENTITLEMENTS_PORT,
   MILEAGE_COMPLIANCE_PORT,
   PARTY_DIRECTORY_PORT,
+  SUPPLIER_HOURS_PORT,
   SELLER_IDENTITY_PORT,
   SUPPLIER_TARGETING_PORT,
   VEHICLE_DIRECTORY_PORT,
@@ -16,6 +17,7 @@ import { PartyDirectoryAdapter } from './party-directory.adapter';
 import { VehicleDirectoryAdapter } from './vehicle-directory.adapter';
 import { MileageComplianceAdapter } from './mileage-compliance.adapter';
 import { EntitlementsAdapter } from './entitlements.adapter';
+import { SupplierHoursAdapter } from './supplier-hours.adapter';
 
 /**
  * Binds the requests module's fan-out seam to the suppliers module
@@ -69,6 +71,8 @@ export class TargetingModule {
         { provide: MILEAGE_COMPLIANCE_PORT, useExisting: MileageComplianceAdapter },
         EntitlementsAdapter,
         { provide: ENTITLEMENTS_PORT, useExisting: EntitlementsAdapter },
+        SupplierHoursAdapter,
+        { provide: SUPPLIER_HOURS_PORT, useExisting: SupplierHoursAdapter },
       ],
       exports: [
         SUPPLIER_TARGETING_PORT,
@@ -77,6 +81,7 @@ export class TargetingModule {
         VEHICLE_DIRECTORY_PORT,
         MILEAGE_COMPLIANCE_PORT,
         ENTITLEMENTS_PORT,
+        SUPPLIER_HOURS_PORT,
       ],
     };
   }

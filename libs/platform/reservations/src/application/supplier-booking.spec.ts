@@ -39,6 +39,9 @@ function booking(over: Partial<ReservationDTO> = {}): ReservationDTO {
     amountMinor: null,
     currency: null,
     chargedAt: null,
+    quote: null,
+    isRush: false,
+    halfDay: null,
     ...over,
   };
 }
@@ -83,6 +86,8 @@ function make(opts: {
     parties,
     vehicles,
     { now: () => new Date('2026-11-10T00:00:00.000Z') },
+    // No published hours: this suite books exact ranges, not half-days.
+    { hoursFor: async () => null },
   );
   return { service, repo, parties, vehicles };
 }

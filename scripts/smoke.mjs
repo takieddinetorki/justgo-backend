@@ -1958,6 +1958,184 @@ async function main() {
     exist only in an app: consent to the terms, and how many cars an
     account may hold.
   */
+  /*
+    THE DEVIS STEP.
+
+    A service priced on quotation cannot be accepted bare: the workshop
+    answers with a price, the customer agrees or refuses, and the offer
+    lapses if nobody answers. Booked by HALF-DAY, which is how somebody
+    actually books a garage.
+  */
+  section('booking by half-day, and the devis');
+  {
+    const quoteClient = await makeUser('devis');
+    await call('PUT', '/v1/me', {
+      token: quoteClient.token,
+      body: { firstName: 'Nadia', familyName: 'Haddad', phone: '+213555998877' },
+    });
+    const qCar = await call('POST', '/v1/vehicles', {
+      token: quoteClient.token,
+      body: { brand: 'Renault', model: 'Megane', year: 2017, resolveTecDoc: false },
+    });
+
+    // Far enough ahead that the slot is never in the past mid-run.
+    const day = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+    const booked = await call('POST', '/v1/reservations', {
+      token: quoteClient.token,
+      body: {
+        supplierId,
+        serviceTypeKey: 'brake_service',
+        vehicleId: qCar.data?.id,
+        date: day,
+        halfDay: 'morning',
+        isRush: true,
+      },
+    });
+    const bookingId = booked.data?.id;
+    check('a half-day booking is accepted', booked.status === 201, `status ${booked.status}`);
+    check('and is stored as a real time range the calendar can use',
+      Boolean(booked.data?.slotStart) && Boolean(booked.data?.slotEnd)
+        && booked.data?.slotStart < booked.data?.slotEnd,
+      `${booked.data?.slotStart} -> ${booked.data?.slotEnd}`);
+    check('while remembering it was asked for as a half-day',
+      booked.data?.halfDay === 'morning' && booked.data?.isRush === true,
+      `halfDay ${booked.data?.halfDay} rush ${booked.data?.isRush}`);
+
+    const both = await call('POST', '/v1/reservations', {
+      token: quoteClient.token,
+      body: {
+        supplierId, serviceTypeKey: 'brake_service', vehicleId: qCar.data?.id,
+        date: day, halfDay: 'afternoon', slotStart: new Date().toISOString(),
+        slotEnd: new Date().toISOString(),
+      },
+    });
+    check('sending both ways of saying when is refused', both.status === 400,
+      `status ${both.status}`);
+
+    /*
+      A QUOTED SERVICE CANNOT BE ACCEPTED BARE. This is the whole point
+      of the step: a customer agreeing to a number nobody said.
+    */
+    const bare = await call('PATCH', `/v1/supplier/reservations/${bookingId}`, {
+      token: seller.token, body: { action: 'accept' },
+    });
+    check('a quoted service cannot be accepted without a price',
+      bare.status === 422 && bare.data?.error?.code === 'QUOTE_REQUIRED',
+      `status ${bare.status} ${bare.data?.error?.code}`);
+
+    const overRush = await call('PATCH', `/v1/supplier/reservations/${bookingId}`, {
+      token: seller.token,
+      body: { action: 'quote', amountMinor: 450000, currency: 'DZD', validForHours: 48,
+        rushSurchargeMinor: 900000 },
+    });
+    check('a rush surcharge larger than the job is refused',
+      overRush.status === 422 && overRush.data?.error?.code === 'RUSH_EXCEEDS_TOTAL',
+      `status ${overRush.status} ${overRush.data?.error?.code}`);
+
+    const quoted = await call('PATCH', `/v1/supplier/reservations/${bookingId}`, {
+      token: seller.token,
+      body: { action: 'quote', amountMinor: 450000, currency: 'DZD', validForHours: 48,
+        quoteNote: 'Plaquettes avant + disques', rushSurchargeMinor: 50000 },
+    });
+    check('the workshop answers with a devis',
+      quoted.data?.status === 'quoted' && quoted.data?.quote?.amountMinor === 450000,
+      `status ${quoted.status} ${quoted.data?.status}`);
+    check('which carries its own deadline',
+      Boolean(quoted.data?.quote?.expiresAt) && quoted.data?.quote?.expiresAt > quoted.data?.quote?.quotedAt,
+      `expires ${quoted.data?.quote?.expiresAt}`);
+    check('and states what the hurry cost, inside the total',
+      quoted.data?.quote?.rushSurchargeMinor === 50000,
+      `${quoted.data?.quote?.rushSurchargeMinor}`);
+
+    /*
+      A QUOTED BOOKING STILL HOLDS ITS SLOT, or a second customer could
+      take it while the first is deciding and both end up confirmed.
+    */
+    const sameSlot = await call('POST', '/v1/reservations', {
+      token: client.token,
+      body: { supplierId, serviceTypeKey: 'brake_service',
+        slotStart: booked.data?.slotStart, slotEnd: booked.data?.slotEnd },
+    });
+    check('and holds its slot while the customer decides',
+      sameSlot.status === 409 || sameSlot.status === 422,
+      `status ${sameSlot.status} ${sameSlot.data?.error?.code}`);
+
+    // The devis is a real document: signed, numbered, verifiable.
+    const devis = await eventually('a signed devis is issued', async () => {
+      const res = await call('GET', '/v1/documents?type=quotation&limit=50', {
+        token: quoteClient.token,
+      });
+      return (res.data?.items ?? []).find((d) => d.subjectId === bookingId) ?? null;
+    });
+    if (devis) {
+      ok('a signed devis is issued', `${devis.number}`);
+      check('numbered in the DEV series', String(devis.number).startsWith('DEV-'), devis.number);
+      const scan = await verifyRetrying(devis.contentHash);
+      const says = (scan.data?.content?.fields ?? []).map((f) => `${f.label}=${f.value}`).join(' | ');
+      check('and reads back the price and the customer',
+        says.includes('Nadia Haddad') && says.includes('450') ,
+        says.slice(0, 120));
+    }
+
+    const byOther = await call('POST', `/v1/reservations/${bookingId}/quote`, {
+      token: client.token, body: { answer: 'accept' },
+    });
+    check("another customer cannot answer somebody else's devis",
+      byOther.status === 404, `status ${byOther.status}`);
+
+    const agreed = await call('POST', `/v1/reservations/${bookingId}/quote`, {
+      token: quoteClient.token, body: { answer: 'accept' },
+    });
+    check('the customer agrees and the booking is confirmed',
+      agreed.data?.status === 'accepted', `status ${agreed.status} ${agreed.data?.status}`);
+
+    const twice = await call('POST', `/v1/reservations/${bookingId}/quote`, {
+      token: quoteClient.token, body: { answer: 'decline' },
+    });
+    check('and cannot change their mind afterwards', twice.status === 409,
+      `status ${twice.status} ${twice.data?.error?.code}`);
+
+    /*
+      REFUSING IS ITS OWN OUTCOME, not a cancellation: a business that
+      cannot tell "my prices are wrong" from "they changed their mind"
+      cannot fix either.
+    */
+    const second = await call('POST', '/v1/reservations', {
+      token: quoteClient.token,
+      body: { supplierId, serviceTypeKey: 'brake_service', vehicleId: qCar.data?.id,
+        date: day, halfDay: 'afternoon' },
+    });
+    await call('PATCH', `/v1/supplier/reservations/${second.data?.id}`, {
+      token: seller.token,
+      body: { action: 'quote', amountMinor: 1200000, currency: 'DZD', validForHours: 24 },
+    });
+    const refused = await call('POST', `/v1/reservations/${second.data?.id}/quote`, {
+      token: quoteClient.token, body: { answer: 'decline' },
+    });
+    check('a refused devis ends the booking as declined, not cancelled',
+      refused.data?.status === 'declined', `${refused.data?.status}`);
+
+    const freed = await call('POST', '/v1/reservations', {
+      token: client.token,
+      body: { supplierId, serviceTypeKey: 'brake_service',
+        slotStart: second.data?.slotStart, slotEnd: second.data?.slotEnd },
+    });
+    check('and frees the slot it was holding', freed.status === 201,
+      `status ${freed.status}`);
+    if (freed.data?.id) {
+      await call('PATCH', `/v1/supplier/reservations/${freed.data.id}`, {
+        token: seller.token, body: { action: 'reject', reason: 'smoke cleanup' },
+      });
+    }
+
+    const nonsense = await call('PATCH', `/v1/supplier/reservations/${bookingId}`, {
+      token: seller.token,
+      body: { action: 'quote', amountMinor: 1000, currency: 'DZD', validForHours: 0 },
+    });
+    check('a devis with no real deadline is refused', nonsense.status === 400,
+      `status ${nonsense.status}`);
+  }
+
   section('reference data, consent, and the one-car limit');
   {
     // PUBLIC: a sign-up form draws these before anybody has an account.

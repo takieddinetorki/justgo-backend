@@ -7,7 +7,7 @@ import type { ReservationDTO, SupplierReservationDTO } from './contract/dto';
 
 const actionSchema = z
   .object({
-    action: z.enum(['accept', 'reject', 'reschedule', 'complete', 'charge']),
+    action: z.enum(['accept', 'quote', 'reject', 'reschedule', 'complete', 'charge']),
     reason: z.string().max(500).optional(),
     slotStart: z.string().datetime().optional(),
     slotEnd: z.string().datetime().optional(),
@@ -17,6 +17,12 @@ const actionSchema = z
      */
     amountMinor: z.number().int().nonnegative().optional(),
     currency: z.string().length(3).regex(/^[A-Z]{3}$/).optional(),
+    /** What the workshop will do for the money. Printed on the devis. */
+    quoteNote: z.string().max(2000).optional(),
+    /** How long the offer stands. The supplier decides, not the platform. */
+    validForHours: z.number().int().min(1).max(720).optional(),
+    /** The part of the total that is the rush surcharge, if any. */
+    rushSurchargeMinor: z.number().int().nonnegative().optional(),
   })
   .strict()
   .refine((v) => v.action !== 'reschedule' || (v.slotStart && v.slotEnd), {
@@ -24,6 +30,12 @@ const actionSchema = z
   })
   .refine((v) => v.action !== 'charge' || v.amountMinor !== undefined, {
     message: 'charge requires amountMinor',
+  })
+  .refine((v) => v.action !== 'quote' || v.amountMinor !== undefined, {
+    message: 'quote requires amountMinor',
+  })
+  .refine((v) => v.action !== 'quote' || v.validForHours !== undefined, {
+    message: 'quote requires validForHours',
   })
   /*
     An amount with no currency is the failure mode that reaches the
@@ -85,6 +97,20 @@ export class SupplierReservationsController {
     switch (parsed.data.action) {
       case 'accept':
         return this.reservations.accept(supplierId, rid);
+      /*
+        ANSWERING WITH A PRICE. Required for a service type priced on
+        quotation — accepting one bare is refused with QUOTE_REQUIRED,
+        because a customer agreeing to an unknown number is exactly what
+        the devis step exists to prevent.
+      */
+      case 'quote':
+        return this.reservations.quote(supplierId, rid, {
+          amountMinor: parsed.data.amountMinor as number,
+          currency: (parsed.data.currency ?? 'DZD') as string,
+          note: parsed.data.quoteNote,
+          validForHours: parsed.data.validForHours as number,
+          rushSurchargeMinor: parsed.data.rushSurchargeMinor,
+        });
       case 'reject':
         return this.reservations.reject(supplierId, rid, parsed.data.reason);
       case 'reschedule':

@@ -2,6 +2,7 @@ import type { AccountId, ReservationId, SupplierId } from '@justgo/kernel';
 import type {
   ChargeDTO,
   CreateReservationDTO,
+  SendQuoteDTO,
   RescheduleDTO,
   ReservationDTO,
   SupplierReservationDTO,
@@ -28,6 +29,22 @@ export interface ReservationsPort {
    */
   getForSupplier(supplierId: SupplierId, id: ReservationId): Promise<SupplierReservationDTO>;
   accept(supplierId: SupplierId, id: ReservationId): Promise<ReservationDTO>;
+  /**
+   * Answer with a price instead of a bare acceptance.
+   *
+   * Required for a service type whose `pricing_model` is `quote`; the
+   * booking moves to `quoted` and waits for the customer. A devis is
+   * also issued as a signed `quotation` document, off the event.
+   */
+  quote(supplierId: SupplierId, id: ReservationId, input: SendQuoteDTO): Promise<ReservationDTO>;
+  /** The CUSTOMER answers the devis. */
+  answerQuote(
+    clientAccountId: AccountId,
+    id: ReservationId,
+    answer: 'accept' | 'decline',
+  ): Promise<ReservationDTO>;
+  /** Timer-driven: move lapsed devis to `expired`, freeing their slots. */
+  expireLapsedQuotes(): Promise<number>;
   reject(supplierId: SupplierId, id: ReservationId, reason?: string): Promise<ReservationDTO>;
   reschedule(supplierId: SupplierId, id: ReservationId, input: RescheduleDTO): Promise<ReservationDTO>;
   /**

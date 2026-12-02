@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { REQUESTS_PORT, type RequestsPort } from '@justgo/requests';
 import { VEHICLES_PORT, type VehiclesPort } from '@justgo/vehicles';
+import { RESERVATIONS_PORT, type ReservationsPort } from '@justgo/reservations';
 
 /**
  * Background schedulers (§8.1 expiry, §1/§13 reminders). Timer-driven, never
@@ -22,6 +23,7 @@ export class SchedulerRunner implements OnApplicationBootstrap, OnApplicationShu
   constructor(
     @Optional() @Inject(REQUESTS_PORT) private readonly requests: RequestsPort | null,
     @Optional() @Inject(VEHICLES_PORT) private readonly vehicles: VehiclesPort | null,
+    @Optional() @Inject(RESERVATIONS_PORT) private readonly reservations: ReservationsPort | null,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -31,6 +33,15 @@ export class SchedulerRunner implements OnApplicationBootstrap, OnApplicationShu
     }
     if (this.vehicles) {
       this.every(6 * 60 * minute, 'maintenance reminders', () => this.vehicles!.sweepDueMaintenance());
+    }
+    /*
+      A devis holds its slot while the customer decides, so a lapsed one
+      has to be swept or the workshop's calendar fills with offers nobody
+      answered. Every minute, matching request expiry — the deadline is
+      stated in hours, so a minute of lag is invisible.
+    */
+    if (this.reservations) {
+      this.every(minute, 'devis expiry', () => this.reservations!.expireLapsedQuotes());
     }
   }
 

@@ -26,10 +26,32 @@ const createSchema = z
     branchId: z.string().uuid().optional(),
     serviceTypeKey: z.string().min(1).max(64),
     vehicleId: z.string().uuid().optional(),
-    slotStart: z.string().datetime(),
-    slotEnd: z.string().datetime(),
+    /*
+      TWO WAYS TO SAY WHEN, because both are real: a garage takes
+      "Tuesday morning", a diagnostics bay with one lift takes 10:30.
+      Exactly one of the pairs must be sent; the half-day form is
+      resolved against the supplier's own opening hours and what gets
+      stored is always an exact range.
+    */
+    slotStart: z.string().datetime().optional(),
+    slotEnd: z.string().datetime().optional(),
+    date: z.string().date().optional(),
+    halfDay: z.enum(['morning', 'afternoon']).optional(),
     note: z.string().max(500).optional(),
+    /** Ask for it urgently. The workshop prices the hurry, not us. */
+    isRush: z.boolean().optional(),
   })
+  .strict()
+  .refine(
+    (v) => (v.slotStart && v.slotEnd) || (v.date && v.halfDay),
+    { message: 'Send either slotStart + slotEnd, or date + halfDay' },
+  )
+  .refine((v) => !((v.slotStart || v.slotEnd) && (v.date || v.halfDay)), {
+    message: 'Send either slotStart + slotEnd, or date + halfDay — not both',
+  });
+
+const quoteAnswerSchema = z
+  .object({ answer: z.enum(['accept', 'decline']) })
   .strict();
 
 /** Client reservation endpoints (§15 client — fulfilment). */
@@ -59,6 +81,34 @@ export class ReservationsController {
     computed from the CALLER's own vehicles, and a business account has
     none, so it is never locked by this. Nothing extra to special-case.
   */
+  /**
+   * The customer answers the devis.
+   *
+   * `accept` confirms the booking at the quoted price and is what moves
+   * it to `accepted`; `decline` ends it as `declined` — distinct from
+   * cancelling, which is walking away before any price existed. A devis
+   * that has lapsed is **409 `QUOTE_EXPIRED`**, checked against the
+   * database clock rather than ours, because the sweep may not have run
+   * yet and accepting a withdrawn price would hold the workshop to it.
+   */
+  @Post(':id/quote')
+  @RequirePermissions('reservation.create')
+  async answerQuote(
+    @CurrentAuth() auth: AuthContext,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ): Promise<ReservationDTO> {
+    const parsed = quoteAnswerSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ValidationError('Invalid devis answer', { issues: parsed.error.issues });
+    }
+    return this.reservations.answerQuote(
+      auth.accountId,
+      asId<ReservationId>(id),
+      parsed.data.answer,
+    );
+  }
+
   @Get()
   @RequirePermissions('reservation.create')
   @UseGuards(MileageUpToDateGuard)

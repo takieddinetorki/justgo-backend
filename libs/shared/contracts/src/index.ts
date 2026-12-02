@@ -8,6 +8,7 @@ export * from './lib/party-directory.port';
 export * from './lib/vehicle-directory.port';
 export * from './lib/mileage-compliance.port';
 export * from './lib/entitlements.port';
+export * from './lib/supplier-hours.port';
 export * from './lib/service-catalog.port';
 export * from './lib/catalogue.port';
 export * from './lib/contracts.module';

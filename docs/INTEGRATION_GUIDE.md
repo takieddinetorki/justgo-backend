@@ -343,6 +343,13 @@ secret, in which case the API holds no key it may sign with.
 
 ### Client · Garage (vehicles) — Phase 2
 All require the `vehicle.manage` permission (client/fleet roles).
+
+**One car per account, for now.** Adding a second is
+`422 VEHICLE_LIMIT_REACHED`, with `limit` and `owned` in
+`error.details`. The ceiling is raised by support (and later by the
+paywall); the cars an account already holds are never taken away when a
+limit changes. Build the empty state and the refusal, not a hidden
+"add car" button.
 - **`GET /v1/vehicles`** → `{ items: Vehicle[] }`.
 - **`POST /v1/vehicles`** body:
   ```json
@@ -704,6 +711,84 @@ their service types via **`GET /v1/catalogue/service-types?vertical=workshop`**
 ```
 Status: `pending → accepted | rejected | rescheduled`; `accepted → completed | cancelled`.
 
+#### Booking: a half-day, or an exact slot
+
+Two ways to say *when*, and exactly one per request:
+
+```json
+POST /v1/reservations
+{ "supplierId":"…", "serviceTypeKey":"brake_service", "vehicleId":"…",
+  "date":"2026-12-09", "halfDay":"morning", "isRush":false }
+```
+```json
+POST /v1/reservations
+{ "supplierId":"…", "serviceTypeKey":"oil_change",
+  "slotStart":"2026-12-09T08:00:00Z", "slotEnd":"2026-12-09T09:00:00Z" }
+```
+
+`date` + `halfDay` is what a garage actually takes. It is resolved against
+**that supplier's published opening hours** at the moment of booking —
+falling back to 08:00–12:00 / 13:00–17:00 when they have published none —
+and what is stored is always an exact range. Sending both forms, or half
+of either, is a **400**.
+
+The response carries `halfDay` back so you can show *Matin* without
+reverse-engineering it from 08:00. `slotStart`/`slotEnd` stay the
+authority on when the appointment is.
+
+`isRush` asks for it urgently. It is a **request, not a price**: the
+workshop decides what the hurry is worth and puts it in the devis.
+
+#### The devis
+
+What happens after booking depends on the service type's pricing:
+
+| `pricing_model` | What the workshop does | Status after |
+|---|---|---|
+| `fixed` (e.g. `oil_change`) | accepts directly | `accepted` |
+| `quote` (e.g. `brake_service`) | **must** send a devis | `quoted` |
+
+A quoted service accepted bare is **422 `QUOTE_REQUIRED`** — a customer
+must never be agreeing to a number nobody said out loud.
+
+Once quoted, the booking carries a `quote` block and waits for you:
+
+```json
+POST /v1/reservations/{id}/quote
+{ "answer": "accept" }
+```
+
+- **`accept`** confirms at the quoted price → `accepted`.
+- **`decline`** ends it → `declined`.
+- A lapsed devis is **409 `QUOTE_EXPIRED`**, checked against the database
+  clock — the sweep runs every minute, so a just-lapsed offer can still
+  read `quoted`, and accepting it would hold the workshop to a price it
+  had withdrawn.
+
+A **signed devis** (`DEV-` series) appears in `GET /v1/documents?type=quotation`
+within seconds. It is a real document: printable, scannable, verifiable,
+the same machinery as a facture.
+
+`quote.rushSurchargeMinor` is the part of `quote.amountMinor` charged for
+urgency — **included in** the total, not added to it.
+
+**Four different ways a booking does not happen**, and they are not
+interchangeable:
+
+| Status | Means |
+|---|---|
+| `rejected` | the workshop said no |
+| `declined` | the customer refused the price |
+| `expired` | nobody answered the devis in time |
+| `cancelled` | the customer walked away before any price existed |
+
+A business that cannot tell *my prices are wrong* from *I was too slow*
+cannot fix either. Render them differently.
+
+**One devis per booking.** A revised price means rejecting and re-booking;
+that is what keeps the numbered series gapless and the document idempotent
+against a redelivered event.
+
 Once the job is finished and priced, `Reservation` carries
 `amountMinor`, `currency` and `chargedAt`, and a **facture** appears in
 `GET /v1/documents` for it. `amountMinor` is `null` until then — including
@@ -869,7 +954,7 @@ and `listing.bid.declined` (buyer). A decline carries
   scanned confirmation lands** — see Documents below. A booking made with
   another business is **404**, never 403.
 - **`PATCH /v1/supplier/reservations/{id}`** body
-  `{ action:"accept|reject|reschedule|complete|charge", reason?, slotStart?, slotEnd?, amountMinor?, currency? }`
+  `{ action:"accept|quote|reject|reschedule|complete|charge", reason?, slotStart?, slotEnd?, amountMinor?, currency?, quoteNote?, validForHours?, rushSurchargeMinor? }`
   → `Reservation`. `reschedule` needs `slotStart`+`slotEnd`. Needs `reservation.manage`.
 
 A `SupplierReservation` is the booking **plus who is bringing which car**:

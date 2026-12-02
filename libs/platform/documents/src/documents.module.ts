@@ -16,6 +16,7 @@ import { DocumentsController } from './documents.controller';
 import { SupplierDocumentsController } from './supplier-documents.controller';
 import { ReservationDocumentReactor } from './application/reservation-document.reactor';
 import { FactureReactor } from './application/facture.reactor';
+import { DevisReactor } from './application/devis.reactor';
 
 export interface DocumentsModuleOptions {
   /** PKCS#8 PEM. Omit ONLY in dev — see the warning in the factory. */
@@ -139,6 +140,7 @@ export class DocumentsModule {
         DocumentsService,
         ReservationDocumentReactor,
         FactureReactor,
+        DevisReactor,
       ],
       exports: [DOCUMENTS_PORT, DOCUMENT_SIGNER],
     };

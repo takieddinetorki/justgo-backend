@@ -15,6 +15,7 @@ import { makeEvent, PgOutboxStore } from '@justgo/events';
 import type { CreateReservationDTO, ReservationDTO, ReservationStatus } from '../contract/dto';
 import {
   RESERVATION_CHARGED,
+  RESERVATION_QUOTED,
   RESERVATION_REQUESTED,
   RESERVATION_STATUS_CHANGED,
 } from '../contract/events';
@@ -35,10 +36,20 @@ interface Row {
   amount_minor: string | null;
   currency: string | null;
   charged_at: Date | null;
+  quoted_amount_minor: string | null;
+  quoted_currency: string | null;
+  quote_note: string | null;
+  quoted_at: Date | null;
+  quote_expires_at: Date | null;
+  is_rush: boolean;
+  rush_surcharge_minor: string | null;
+  half_day: string | null;
 }
 
 const COLS = `id, client_account_id, supplier_id, branch_id, service_type_key, vehicle_id,
-  slot_start, slot_end, status, note, created_at, amount_minor, currency, charged_at`;
+  slot_start, slot_end, status, note, created_at, amount_minor, currency, charged_at,
+  quoted_amount_minor, quoted_currency, quote_note, quoted_at, quote_expires_at,
+  is_rush, rush_surcharge_minor, half_day`;
 
 /** Postgres unique-violation SQLSTATE — the double-booking guard fires this. */
 const UNIQUE_VIOLATION = '23505';
@@ -60,6 +71,26 @@ function toDTO(r: Row): ReservationDTO {
     amountMinor: r.amount_minor === null ? null : Number(r.amount_minor),
     currency: r.currency,
     chargedAt: r.charged_at ? r.charged_at.toISOString() : null,
+    /*
+      The devis is a block or it is nothing. Every field of it is written
+      in one statement, so a half-populated quote would mean a bug, not a
+      state the product has — and surfacing it as a partial object would
+      let a screen render a price with no expiry.
+    */
+    quote:
+      r.quoted_amount_minor === null || r.quoted_at === null || r.quote_expires_at === null
+        ? null
+        : {
+            amountMinor: Number(r.quoted_amount_minor),
+            currency: r.quoted_currency ?? '',
+            note: r.quote_note,
+            quotedAt: r.quoted_at.toISOString(),
+            expiresAt: r.quote_expires_at.toISOString(),
+            rushSurchargeMinor:
+              r.rush_surcharge_minor === null ? null : Number(r.rush_surcharge_minor),
+          },
+    isRush: r.is_rush === true,
+    halfDay: (r.half_day as ReservationDTO['halfDay']) ?? null,
   };
 }
 
@@ -107,15 +138,26 @@ export class PgReservationsRepository {
     }
   }
 
-  async create(clientAccountId: AccountId, input: CreateReservationDTO): Promise<ReservationDTO> {
+  /**
+   * `slotStart`/`slotEnd` are REQUIRED here, though optional on the DTO.
+   *
+   * The caller may send either an exact range or a date plus a half-day;
+   * the service resolves whichever arrived into a range before calling
+   * this, so by the time a row is written there is exactly one way to
+   * express when the appointment is.
+   */
+  async create(
+    clientAccountId: AccountId,
+    input: CreateReservationDTO & { slotStart: string; slotEnd: string },
+  ): Promise<ReservationDTO> {
     return this.tx(async (c) => {
       let res;
       try {
         res = await c.query<Row>(
           `insert into reservations.reservations
              (client_account_id, supplier_id, branch_id, service_type_key, vehicle_id,
-              slot_start, slot_end, note)
-           values ($1,$2,$3,$4,$5,$6,$7,$8) returning ${COLS}`,
+              slot_start, slot_end, note, is_rush, half_day)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning ${COLS}`,
           [
             clientAccountId,
             input.supplierId,
@@ -125,6 +167,8 @@ export class PgReservationsRepository {
             input.slotStart,
             input.slotEnd,
             input.note ?? null,
+            input.isRush === true,
+            input.halfDay ?? null,
           ],
         );
       } catch (error) {
@@ -187,6 +231,232 @@ export class PgReservationsRepository {
     );
     const row = res.rows[0];
     return row ? toDTO(row) : null;
+  }
+
+  /**
+   * The workshop answers with a price.
+   *
+   * One statement, so a devis is never half-written: amount, currency,
+   * note, the instant and the deadline all land together or none do. The
+   * status moves to `quoted` in the same update, which is what holds the
+   * slot while the customer decides.
+   *
+   * The deadline is computed HERE from the supplier's `validForHours`
+   * rather than sent as a timestamp, so the clock that decides whether an
+   * offer has lapsed is the same clock the sweep reads — a client-supplied
+   * expiry would be a client-supplied clock.
+   */
+  async quote(
+    supplierId: SupplierId,
+    id: ReservationId,
+    input: {
+      amountMinor: number;
+      currency: string;
+      note?: string;
+      validForHours: number;
+      rushSurchargeMinor?: number;
+    },
+  ): Promise<ReservationDTO> {
+    return this.tx(async (c) => {
+      const cur = await c.query<Row>(
+        `select ${COLS} from reservations.reservations
+          where id = $1 and supplier_id = $2 for update`,
+        [id, supplierId],
+      );
+      const row = cur.rows[0];
+      if (!row) throw new NotFoundError('Reservation', id);
+
+      const from = row.status as ReservationStatus;
+      assertReservationTransition(from, 'quoted');
+
+      const res = await c.query<Row>(
+        `update reservations.reservations
+            set status = 'quoted',
+                quoted_amount_minor = $3,
+                quoted_currency = $4,
+                quote_note = $5,
+                quoted_at = now(),
+                quote_expires_at = now() + make_interval(hours => $6),
+                rush_surcharge_minor = $7,
+                updated_at = now()
+          where id = $1 and supplier_id = $2 returning ${COLS}`,
+        [
+          id,
+          supplierId,
+          input.amountMinor,
+          input.currency,
+          input.note ?? null,
+          input.validForHours,
+          input.rushSurchargeMinor ?? null,
+        ],
+      );
+
+      const updated = res.rows[0];
+      await this.outbox.appendWith(c, [
+        makeEvent({
+          type: RESERVATION_STATUS_CHANGED,
+          aggregateId: asId<Uuid>(id),
+          payload: {
+            reservationId: id,
+            clientAccountId: row.client_account_id,
+            supplierId: row.supplier_id,
+            from,
+            to: 'quoted',
+            serviceTypeKey: updated.service_type_key,
+            slotStart: updated.slot_start.toISOString(),
+            slotEnd: updated.slot_end.toISOString(),
+            vehicleId: updated.vehicle_id,
+          },
+        }),
+        /*
+          Its own event, because the consumer is different: `documents`
+          issues the devis off this and nothing else, and does not want
+          to re-derive "was there a price on that status change?" from a
+          stream that also carries rejections and reschedules.
+        */
+        makeEvent({
+          type: RESERVATION_QUOTED,
+          aggregateId: asId<Uuid>(id),
+          payload: {
+            reservationId: id,
+            clientAccountId: row.client_account_id,
+            supplierId: row.supplier_id,
+            amountMinor: Number(updated.quoted_amount_minor),
+            currency: updated.quoted_currency,
+            note: updated.quote_note,
+            expiresAt: updated.quote_expires_at?.toISOString() ?? null,
+            rushSurchargeMinor:
+              updated.rush_surcharge_minor === null ? null : Number(updated.rush_surcharge_minor),
+            serviceTypeKey: updated.service_type_key,
+            slotStart: updated.slot_start.toISOString(),
+            slotEnd: updated.slot_end.toISOString(),
+            vehicleId: updated.vehicle_id,
+            isRush: updated.is_rush === true,
+          },
+        }),
+      ]);
+      return toDTO(updated);
+    });
+  }
+
+  /**
+   * The customer answers the devis.
+   *
+   * `accept` confirms the booking at the quoted price; `decline` ends it.
+   * Both are scoped to the CLIENT, and both re-read the row under a lock
+   * because the thing most likely to have changed underneath is the
+   * expiry — a devis that lapsed a second ago must not be acceptable.
+   */
+  async answerQuote(
+    clientAccountId: AccountId,
+    id: ReservationId,
+    answer: 'accept' | 'decline',
+  ): Promise<ReservationDTO> {
+    return this.tx(async (c) => {
+      const cur = await c.query<Row>(
+        `select ${COLS} from reservations.reservations
+          where id = $1 and client_account_id = $2 for update`,
+        [id, clientAccountId],
+      );
+      const row = cur.rows[0];
+      if (!row) throw new NotFoundError('Reservation', id);
+
+      const from = row.status as ReservationStatus;
+      const next: ReservationStatus = answer === 'accept' ? 'accepted' : 'declined';
+      assertReservationTransition(from, next);
+
+      /*
+        CHECKED AGAINST THE DATABASE CLOCK, not against ours. The sweep
+        may not have run yet, so a lapsed offer can still read `quoted` —
+        and accepting one would hold the workshop to a price it had
+        already withdrawn.
+      */
+      if (answer === 'accept') {
+        const live = await c.query<{ expired: boolean }>(
+          `select (quote_expires_at is not null and quote_expires_at <= now()) as expired
+             from reservations.reservations where id = $1`,
+          [id],
+        );
+        if (live.rows[0]?.expired) {
+          throw new ConflictError(
+            'QUOTE_EXPIRED',
+            'This devis has expired. Ask the workshop for a new one.',
+            { expiresAt: row.quote_expires_at?.toISOString() ?? null },
+          );
+        }
+      }
+
+      const res = await c.query<Row>(
+        `update reservations.reservations set status = $3, updated_at = now()
+          where id = $1 and client_account_id = $2 returning ${COLS}`,
+        [id, clientAccountId, next],
+      );
+
+      await this.outbox.appendWith(c, [
+        makeEvent({
+          type: RESERVATION_STATUS_CHANGED,
+          aggregateId: asId<Uuid>(id),
+          payload: {
+            reservationId: id,
+            clientAccountId: row.client_account_id,
+            supplierId: row.supplier_id,
+            from,
+            to: next,
+            serviceTypeKey: res.rows[0].service_type_key,
+            slotStart: res.rows[0].slot_start.toISOString(),
+            slotEnd: res.rows[0].slot_end.toISOString(),
+            vehicleId: res.rows[0].vehicle_id,
+          },
+        }),
+      ]);
+      return toDTO(res.rows[0]);
+    });
+  }
+
+  /**
+   * Move lapsed devis to `expired`, freeing their slots.
+   *
+   * Run on a timer, never on a request path (§17.4). Set-based and
+   * idempotent: the WHERE clause is the whole guard, so two runners
+   * overlapping cannot double-expire anything.
+   *
+   * Returns how many lapsed, which is what the scheduler logs.
+   */
+  async expireLapsedQuotes(): Promise<number> {
+    return this.tx(async (c) => {
+      const res = await c.query<Row>(
+        `update reservations.reservations
+            set status = 'expired', updated_at = now()
+          where status = 'quoted'
+            and quote_expires_at is not null
+            and quote_expires_at <= now()
+          returning ${COLS}`,
+      );
+
+      if (res.rowCount === 0) return 0;
+
+      await this.outbox.appendWith(
+        c,
+        res.rows.map((row) =>
+          makeEvent({
+            type: RESERVATION_STATUS_CHANGED,
+            aggregateId: asId<Uuid>(row.id),
+            payload: {
+              reservationId: row.id,
+              clientAccountId: row.client_account_id,
+              supplierId: row.supplier_id,
+              from: 'quoted',
+              to: 'expired',
+              serviceTypeKey: row.service_type_key,
+              slotStart: row.slot_start.toISOString(),
+              slotEnd: row.slot_end.toISOString(),
+              vehicleId: row.vehicle_id,
+            },
+          }),
+        ),
+      );
+      return res.rowCount ?? 0;
+    });
   }
 
   /**

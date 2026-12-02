@@ -54,9 +54,15 @@ describePg('booking flow', () => {
 
   beforeAll(() => {
     pool = new Pool({ connectionString: DATABASE_URL });
-    service = new ReservationsService(new PgReservationsRepository(pool), catalog, noParties, noVehicles, {
-      now: () => new Date(),
-    });
+    service = new ReservationsService(
+      new PgReservationsRepository(pool),
+      catalog,
+      noParties,
+      noVehicles,
+      { now: () => new Date() },
+      // This suite books exact ranges; half-day resolution has its own spec.
+      { hoursFor: async () => null },
+    );
   });
 
   afterAll(async () => {
