@@ -1,6 +1,11 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { BusinessRuleError, type AccountId, type VehicleId } from '@justgo/kernel';
-import { CATALOGUE_PORT, type CataloguePort } from '@justgo/contracts';
+import {
+  CATALOGUE_PORT,
+  ENTITLEMENTS_PORT,
+  type CataloguePort,
+  type EntitlementsPort,
+} from '@justgo/contracts';
 import type { VehiclesPort } from '../contract/vehicles.port';
 import type {
   AddMaintenanceTaskDTO,
@@ -23,7 +28,44 @@ export class VehiclesService implements VehiclesPort {
   constructor(
     @Inject(VEHICLES_REPOSITORY) private readonly repo: PgVehiclesRepository,
     @Inject(CATALOGUE_PORT) private readonly catalogue: CataloguePort,
+    /*
+      Non-optional on purpose. A limit that silently resolves to null is
+      no limit at all, and this is the seam the paywall will hang off — a
+      mis-wired app should refuse to boot, not quietly hand out cars.
+    */
+    @Inject(ENTITLEMENTS_PORT) private readonly entitlements: EntitlementsPort,
   ) {}
+
+  /**
+   * Refuse the NEXT car once the account is at its limit.
+   *
+   * Counted at the moment of adding rather than cached: the limit is what
+   * support raises when somebody asks or pays, and a stale count would
+   * refuse a car they are now entitled to.
+   *
+   * Cars already owned are never touched. A limit lowered beneath what an
+   * account holds stops the next one and leaves the rest alone — taking
+   * somebody's cars away because a plan changed is not a thing this
+   * should ever do by itself.
+   *
+   * `null` is unlimited; see EntitlementsPort for why that is spelled out
+   * rather than implied by a zero or a missing row.
+   */
+  private async assertRoomForAnother(ownerAccountId: AccountId): Promise<void> {
+    const limit = await this.entitlements.vehicleLimitFor(String(ownerAccountId));
+    if (limit === null) return;
+
+    const owned = await this.repo.list(ownerAccountId);
+    if (owned.length < limit) return;
+
+    throw new BusinessRuleError(
+      'VEHICLE_LIMIT_REACHED',
+      limit === 1
+        ? 'This account may hold one vehicle.'
+        : `This account may hold ${limit} vehicles.`,
+      { limit, owned: owned.length },
+    );
+  }
 
   /**
    * Resolve the KType at garage setup and store only the returned IDs (§10.1).
@@ -55,6 +97,7 @@ export class VehiclesService implements VehiclesPort {
     if (!input.brand && !input.name && !input.vin) {
       throw new BusinessRuleError('VEHICLE_UNDESCRIBED', 'A vehicle needs at least a name, brand, or VIN');
     }
+    await this.assertRoomForAnother(ownerAccountId);
     const tecdoc = await this.resolveTecDoc(input);
     return this.repo.insert(ownerAccountId, input, tecdoc);
   }

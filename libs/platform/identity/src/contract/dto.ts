@@ -6,6 +6,18 @@ export interface AvatarRefDTO {
   path: string;
 }
 
+/**
+ * One recorded acceptance of the terms.
+ *
+ * Kept as its own fact rather than a flag on the account: the questions
+ * people actually ask are WHICH version and WHEN, and a boolean answers
+ * neither — and quietly becomes false the day the terms are revised.
+ */
+export interface TermsAcceptanceDTO {
+  version: string;
+  acceptedAt: string;
+}
+
 export interface AccountDTO {
   id: AccountId;
   authUserId: Uuid;

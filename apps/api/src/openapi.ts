@@ -423,6 +423,39 @@ function schemas(): Record<string, unknown> {
         createdAt: { type: 'string', format: 'date-time' },
       },
     },
+    Country: {
+      type: 'object',
+      description:
+        'A country a form may offer, with the dial code its phone field needs. Exactly one row is `isDefault`.',
+      properties: {
+        code: { type: 'string', minLength: 2, maxLength: 2, example: 'DZ' },
+        dialCode: {
+          type: 'string',
+          example: '213',
+          description: 'E.164 calling code WITHOUT the plus. Text, not a number.',
+        },
+        labelI18n: { type: 'object', additionalProperties: { type: 'string' } },
+        isDefault: { type: 'boolean' },
+      },
+    },
+    Wilaya: {
+      type: 'object',
+      description:
+        'An Algerian wilaya. `code` is text and zero-padded (`01`..`69`) because that is how it appears on every plate and document.',
+      properties: {
+        code: { type: 'string', example: '16' },
+        countryCode: { type: 'string', example: 'DZ' },
+        name: { type: 'string', example: 'Alger' },
+      },
+    },
+    TermsAcceptance: {
+      type: 'object',
+      description: 'One recorded consent. Kept per version, never collapsed to a flag.',
+      properties: {
+        version: { type: 'string', example: '2026-12-01' },
+        acceptedAt: { type: 'string', format: 'date-time' },
+      },
+    },
     MileageHistoryEntry: {
       type: 'object',
       description:
@@ -654,6 +687,19 @@ function schemas(): Record<string, unknown> {
           description:
             'Whether this listing takes offers. Safe to show anyone — it says bidding is open without saying what would be accepted.',
         },
+        sellerVerified: {
+          type: 'boolean',
+          nullable: true,
+          description:
+            'The verified badge. **Null for a private seller**, and that is the honest answer — an individual is not assessed. Do NOT render null as "unverified"; it reads as a warning about somebody we never looked at.',
+        },
+        sellerRating: {
+          type: 'number',
+          nullable: true,
+          example: 4.6,
+          description: 'Null for a private seller, and for a business with no reviews yet.',
+        },
+        sellerRatingCount: { type: 'integer', nullable: true },
         offerRange: {
           allOf: [ref('OfferRange')],
           nullable: true,
@@ -1334,6 +1380,47 @@ function enrich(doc: OpenAPIObject): void {
     summary: 'Get (and self-provision) the current account',
     responses: { ...ok(ref('Account')), ...errors() },
   });
+  set('/v1/catalogue/countries', 'get', {
+    tags: ['Catalogue'],
+    summary: 'Countries, with dial codes',
+    description:
+      '**Public** — a sign-up form needs this before anybody has an account. Ordered with the default first. Stop shipping a hardcoded list in the app: adding a country here is an INSERT, not a release.',
+    responses: { ...ok(listOf('Country')), ...errors() },
+  });
+  set('/v1/catalogue/wilayas', 'get', {
+    tags: ['Catalogue'],
+    summary: 'Wilayas, in legal order',
+    description:
+      '**Public.** The 69 Algerian wilayas with the numbers the law gives them (décret 84-79, extended to 69 by décret présidentiel 26-206 of 25 May 2026). Ordered by code, which is the order they appear in on paperwork — not alphabetically, which makes somebody hunt for 16.\n\n' +
+      '`?country=` defaults to `DZ`. A country with no divisions seeded answers an empty list, not an error.',
+    parameters: [
+      { name: 'country', in: 'query', schema: { type: 'string', minLength: 2, maxLength: 2, default: 'DZ' } },
+    ],
+    responses: { ...ok(listOf('Wilaya')), ...errors() },
+  });
+  set('/v1/me/terms', 'post', {
+    tags: ['Me'],
+    summary: 'Accept a version of the terms',
+    description:
+      'Records WHICH version this account accepted and WHEN. The version comes from the client because only the client knows which document it actually displayed — a server that assumed "the current one" would record consent to a page the user may never have seen.\n\n' +
+      'Idempotent per version: re-sending the same one keeps the original instant. A new version adds a record and leaves the earlier consent standing, because the old consent is still a true fact about the past.',
+    requestBody: body(
+      {
+        type: 'object',
+        required: ['version'],
+        properties: { version: { type: 'string', minLength: 1, maxLength: 64, example: '2026-12-01' } },
+      },
+      { version: '2026-12-01' },
+    ),
+    responses: { ...ok(ref('TermsAcceptance')), ...errors() },
+  });
+  set('/v1/me/terms', 'get', {
+    tags: ['Me'],
+    summary: 'What this account has accepted',
+    description:
+      'Newest first. Compare against the version you are about to show: if it is not in here, ask for consent.',
+    responses: { ...ok(listOf('TermsAcceptance')), ...errors() },
+  });
   set('/v1/me/notification-access', 'get', {
     tags: ['Me'],
     summary: 'May this account be shown its notifications?',
@@ -1342,6 +1429,35 @@ function enrich(doc: OpenAPIObject): void {
       'Locked if **any** vehicle is overdue; an account with no vehicles is never locked. Because it is computed from database state on every call, it clears on every device at once the moment a valid reading is saved — there is no per-device state.\n\n' +
       'READABLE WHILE LOCKED, deliberately: this is what tells the app why it is locked.',
     responses: { ...ok(ref('NotificationAccess')), ...errors() },
+  });
+  set('/v1/admin/accounts/{id}/vehicle-limit', 'patch', {
+    tags: ['Ops'],
+    summary: 'Raise or lower how many cars an account may hold',
+    description:
+      'The product ships "one car per account for now, paywall later". This is how support lifts it — for a second car, a small fleet, or a comp — without a deploy.\n\n' +
+      '`vehicleLimit: null` is UNLIMITED, and has to be expressible: staff and demo accounts hold it, and no number means "no ceiling". `0` blocks any car at all, which is a different state from unlimited.\n\n' +
+      '**Lowering never removes cars already owned.** The limit binds the NEXT one; an account over its new limit keeps everything it has and simply cannot add more. Taking somebody’s cars away because a plan changed is not something this does.\n\n' +
+      'Gated on `support.account.entitlements`, not `platform.admin`: changing a car allowance should not require the power to void documents and suspend businesses. `reason` is required and goes to the log.',
+    parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+    requestBody: body(
+      {
+        type: 'object',
+        required: ['vehicleLimit', 'reason'],
+        properties: {
+          vehicleLimit: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 1000,
+            nullable: true,
+            example: 3,
+            description: '`null` = unlimited. `0` = may hold none.',
+          },
+          reason: { type: 'string', minLength: 3, maxLength: 500 },
+        },
+      },
+      { vehicleLimit: 3, reason: 'Fleet of three, confirmed by phone (ticket 5120)' },
+    ),
+    responses: { ...ok(ref('Account')), ...errors() },
   });
   set('/v1/admin/vehicles/{id}/mileage', 'patch', {
     tags: ['Ops'],
@@ -2299,8 +2415,23 @@ function enrich(doc: OpenAPIObject): void {
       {
         name: 'acceptsOffers',
         in: 'query',
-        schema: { type: 'boolean' },
-        description: 'Only listings taking offers.',
+        schema: { type: 'string', enum: ['true', 'false'] },
+        description:
+          'Only listings taking offers. Send the literal `true` or `false` — `false` used to be read as true and returned exactly what you asked to exclude.',
+      },
+      {
+        name: 'verifiedOnly',
+        in: 'query',
+        schema: { type: 'string', enum: ['true', 'false'] },
+        description:
+          'Only listings from a VERIFIED business. Private sellers are never verified — there is nothing to verify — so this narrows to showroom listings by construction.',
+      },
+      {
+        name: 'minSellerRating',
+        in: 'query',
+        schema: { type: 'number', minimum: 1, maximum: 5 },
+        description:
+          'Only listings from a business rated at least this. A business with no reviews yet is EXCLUDED rather than counted as 0 or 5: "no rating" is not a low rating, but a buyer asking for 4+ is asking for proof.',
       },
       { name: 'limit', in: 'query', schema: { type: 'integer', maximum: 200 } },
     ],

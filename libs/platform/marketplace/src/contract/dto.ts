@@ -77,6 +77,22 @@ export interface ListingDTO extends VehicleSpecDTO {
   acceptsOffers: boolean;
 
   /**
+   * The seller's standing, when the seller is a BUSINESS.
+   *
+   * Both are null for a private seller, and that is the honest answer:
+   * an individual is not verified and carries no rating, so a badge and
+   * a star row simply do not apply to them. Do not render "unverified"
+   * — it reads as a warning about somebody we never assessed.
+   *
+   * Projected from `suppliers.SupplierUpdated`, so it is eventually
+   * consistent: a verification granted a second ago may take a moment to
+   * appear on a listing.
+   */
+  sellerVerified: boolean | null;
+  sellerRating: number | null;
+  sellerRatingCount: number | null;
+
+  /**
    * The seller's acceptance range. **Present only in the seller's own view**
    * and never on a public read: a buyer who learns the floor bids the floor,
    * and every offer above it that the seller would have received is lost.
@@ -163,5 +179,20 @@ export interface ListingQuery {
   maxMileageKm?: number;
   /** Only listings taking offers. */
   acceptsOffers?: boolean;
+  /**
+   * Only listings from a VERIFIED business.
+   *
+   * Private sellers are never verified — there is nothing to verify — so
+   * this narrows to showroom listings by construction.
+   */
+  verifiedOnly?: boolean;
+  /**
+   * Only listings from a business rated at least this, 1 to 5.
+   *
+   * A business with no reviews yet is EXCLUDED when this is set, rather
+   * than treated as 0 or as 5. "No rating" is not a low rating, but a
+   * buyer who asks for 4+ is asking to see proof, and there is none.
+   */
+  minSellerRating?: number;
   limit?: number;
 }

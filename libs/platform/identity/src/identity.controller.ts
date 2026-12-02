@@ -1,9 +1,18 @@
-import { Body, Controller, Delete, Get, Inject, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, Inject, Post, Put } from '@nestjs/common';
 import { z } from 'zod';
 import { CurrentAuth, RequirePermissions, type AuthContext } from '@justgo/auth';
 import { ValidationError, type Uuid } from '@justgo/kernel';
-import type { AccountDTO } from './contract/dto';
+import type { AccountDTO, TermsAcceptanceDTO } from './contract/dto';
 import { IDENTITY_PORT, type IdentityPort } from './contract/identity.port';
+
+/**
+ * The version of the terms the client actually displayed.
+ *
+ * Free text rather than an enum: the terms are a document with its own
+ * release cycle, and pinning the valid versions in backend code would
+ * mean a deploy every time Legal changes a comma.
+ */
+const termsSchema = z.object({ version: z.string().min(1).max(64) }).strict();
 
 /**
  * Images are (bucket, path), never URLs (§14), and the bucket is fixed:
@@ -53,6 +62,41 @@ export class IdentityController {
     return this.identity.currentAccount(auth.accountId as unknown as Uuid, {
       locale: auth.locale,
     });
+  }
+
+  /**
+   * Record that the signed-in account accepts a version of the terms.
+   *
+   * The VERSION is required and comes from the client, because only the
+   * client knows which document it actually displayed. A server that
+   * assumed "the current one" would record consent to a page the user may
+   * never have been shown.
+   *
+   * Idempotent: re-accepting the same version keeps the original instant.
+   */
+  @Post('terms')
+  @RequirePermissions()
+  async acceptTerms(
+    @CurrentAuth() auth: AuthContext,
+    @Body() body: unknown,
+    @Headers('user-agent') userAgent?: string,
+  ): Promise<TermsAcceptanceDTO> {
+    const parsed = termsSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ValidationError('Invalid terms acceptance', { issues: parsed.error.issues });
+    }
+    return this.identity.acceptTerms({
+      accountId: auth.accountId,
+      version: parsed.data.version,
+      userAgent: userAgent ?? null,
+    });
+  }
+
+  /** What this account has accepted, so the app knows whether to ask. */
+  @Get('terms')
+  @RequirePermissions()
+  async terms(@CurrentAuth() auth: AuthContext): Promise<{ items: TermsAcceptanceDTO[] }> {
+    return { items: await this.identity.termsAccepted(auth.accountId) };
   }
 
   @Put()

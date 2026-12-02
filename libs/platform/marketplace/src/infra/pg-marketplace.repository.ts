@@ -63,6 +63,9 @@ interface Row {
   accident_free: boolean | null;
   /** Joined from listing_offer_ranges — present only on a seller-scoped read. */
   accepts_offers?: boolean;
+  seller_verified?: boolean | null;
+  seller_rating?: string | null;
+  seller_rating_count?: number | null;
   range_min_minor?: string | null;
   range_max_minor?: string | null;
   range_currency?: string | null;
@@ -129,6 +132,18 @@ function toDTO(r: Row): ListingDTO {
     ownerCount: r.owner_count,
     accidentFree: r.accident_free,
     acceptsOffers: r.accepts_offers === true,
+    /*
+      Null for a private seller, because there is nothing to assess. The
+      three move together: a row either has a business behind it or does
+      not, and splitting them would let a listing claim a rating with no
+      verification state or the reverse.
+    */
+    sellerVerified: r.seller_verified ?? null,
+    // `numeric` arrives as a string from pg; a rating is a number.
+    sellerRating: r.seller_rating === null || r.seller_rating === undefined
+      ? null
+      : Number(r.seller_rating),
+    sellerRatingCount: r.seller_rating_count ?? null,
   };
 }
 
@@ -281,9 +296,13 @@ export class PgMarketplaceRepository {
       `select ${COLS.split(',')
         .map((x) => `l.${x.trim()}`)
         .join(', ')},
-              (r.listing_id is not null) as accepts_offers
+              (r.listing_id is not null) as accepts_offers,
+              st.is_verified as seller_verified,
+              st.rating as seller_rating,
+              st.rating_count as seller_rating_count
          from marketplace.car_listings l
          left join marketplace.listing_offer_ranges r on r.listing_id = l.id
+         left join marketplace.supplier_standing st on st.supplier_id = l.supplier_id
         where l.status = 'published'
           and ($1::text is null or l.brand ilike $1)
           and ($2::bigint is null or (l.amount_minor is not null and l.amount_minor <= $2))
@@ -296,7 +315,14 @@ export class PgMarketplaceRepository {
           and ($9::int is null or (l.year is not null and l.year >= $9))
           and ($10::int is null or (l.mileage_km is not null and l.mileage_km <= $10))
           and ($11::boolean is null or (r.listing_id is not null) = $11)
-        order by l.created_at desc limit $12`,
+          /*
+            A private seller has no standing, so both of these exclude
+            them by construction — which is what asking for a verified
+            or well-rated seller means.
+          */
+          and ($12::boolean is null or st.is_verified = $12)
+          and ($13::numeric is null or st.rating >= $13)
+        order by l.created_at desc limit $14`,
       [
         query.brand ? `%${query.brand}%` : null,
         query.maxAmountMinor ?? null,
@@ -309,10 +335,39 @@ export class PgMarketplaceRepository {
         query.minYear ?? null,
         query.maxMileageKm ?? null,
         query.acceptsOffers ?? null,
+        query.verifiedOnly ?? null,
+        query.minSellerRating ?? null,
         Math.min(query.limit ?? 50, 200),
       ],
     );
     return res.rows.map(toDTO);
+  }
+
+  /**
+   * Keep the seller-standing projection current.
+   *
+   * Driven by `suppliers.SupplierUpdated`, which already fires on a
+   * profile edit, a verification decision and a rating recomputation
+   * alike. Upsert, because the first event a business ever emits may be
+   * any of those — there is no "created" moment to seed from.
+   */
+  async projectSupplierStanding(input: {
+    supplierId: string;
+    isVerified: boolean;
+    rating: number | null;
+    ratingCount: number;
+  }): Promise<void> {
+    await this.pool.query(
+      `insert into marketplace.supplier_standing
+         (supplier_id, is_verified, rating, rating_count, updated_at)
+       values ($1, $2, $3, $4, now())
+       on conflict (supplier_id) do update set
+         is_verified = excluded.is_verified,
+         rating = excluded.rating,
+         rating_count = excluded.rating_count,
+         updated_at = now()`,
+      [input.supplierId, input.isVerified, input.rating, input.ratingCount],
+    );
   }
 
   async find(listingId: string): Promise<ListingDTO> {

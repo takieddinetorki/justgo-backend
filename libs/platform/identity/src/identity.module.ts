@@ -4,6 +4,7 @@ import { IDENTITY_PORT } from './contract/identity.port';
 import { IdentityService, IDENTITY_REPOSITORY } from './application/identity.service';
 import { PgIdentityRepository } from './infra/pg-identity.repository';
 import { IdentityController } from './identity.controller';
+import { AdminAccountsController } from './admin-accounts.controller';
 import { SessionController } from './session.controller';
 import {
   SessionService,
@@ -18,7 +19,7 @@ import { DriverRoleReactor } from './application/driver-role.reactor';
  * extract-ready (§4.8) — lifting it to a service is a wiring change only.
  */
 @Module({
-  controllers: [IdentityController, SessionController],
+  controllers: [IdentityController, SessionController, AdminAccountsController],
   providers: [
     {
       provide: IDENTITY_REPOSITORY,

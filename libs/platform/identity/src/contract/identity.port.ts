@@ -1,5 +1,10 @@
 import type { AccountId, Uuid } from '@justgo/kernel';
-import type { AccountDTO, ProfilePatchDTO, SupplierScopeDTO } from './dto';
+import type {
+  AccountDTO,
+  ProfilePatchDTO,
+  SupplierScopeDTO,
+  TermsAcceptanceDTO,
+} from './dto';
 
 /**
  * The identity module's public port (§6.1). Other modules resolve accounts
@@ -34,6 +39,28 @@ export interface IdentityPort {
   getByAuthUserId(authUserId: Uuid): Promise<AccountDTO | null>;
   getById(accountId: AccountId): Promise<AccountDTO | null>;
   updateProfile(accountId: AccountId, patch: ProfilePatchDTO): Promise<AccountDTO>;
+  /** Record consent to a version of the terms. Idempotent per version. */
+  acceptTerms(input: {
+    accountId: AccountId;
+    version: string;
+    userAgent?: string | null;
+  }): Promise<TermsAcceptanceDTO>;
+  /** Every version this account has accepted, newest first. */
+  termsAccepted(accountId: AccountId): Promise<TermsAcceptanceDTO[]>;
+  /** Max vehicles this account may own; `null` = unlimited. */
+  vehicleLimit(accountId: AccountId): Promise<number | null>;
+  /**
+   * Support raises or lowers it. `null` = unlimited.
+   *
+   * Lowering never removes cars already owned — the limit binds the next
+   * one. See VehiclesService.assertRoomForAnother.
+   */
+  setVehicleLimit(input: {
+    accountId: AccountId;
+    vehicleLimit: number | null;
+    actorAccountId: AccountId;
+    reason: string;
+  }): Promise<AccountDTO>;
   /**
    * Close an account: the identifiers are blanked and every role is dropped,
    * but the row survives because other people's records reference it.

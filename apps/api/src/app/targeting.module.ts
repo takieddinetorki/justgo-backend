@@ -1,5 +1,6 @@
 import { Module, type DynamicModule } from '@nestjs/common';
 import {
+  ENTITLEMENTS_PORT,
   MILEAGE_COMPLIANCE_PORT,
   PARTY_DIRECTORY_PORT,
   SELLER_IDENTITY_PORT,
@@ -14,6 +15,7 @@ import { SellerIdentityAdapter } from './seller-identity.adapter';
 import { PartyDirectoryAdapter } from './party-directory.adapter';
 import { VehicleDirectoryAdapter } from './vehicle-directory.adapter';
 import { MileageComplianceAdapter } from './mileage-compliance.adapter';
+import { EntitlementsAdapter } from './entitlements.adapter';
 
 /**
  * Binds the requests module's fan-out seam to the suppliers module
@@ -65,6 +67,8 @@ export class TargetingModule {
         { provide: VEHICLE_DIRECTORY_PORT, useExisting: VehicleDirectoryAdapter },
         MileageComplianceAdapter,
         { provide: MILEAGE_COMPLIANCE_PORT, useExisting: MileageComplianceAdapter },
+        EntitlementsAdapter,
+        { provide: ENTITLEMENTS_PORT, useExisting: EntitlementsAdapter },
       ],
       exports: [
         SUPPLIER_TARGETING_PORT,
@@ -72,6 +76,7 @@ export class TargetingModule {
         PARTY_DIRECTORY_PORT,
         VEHICLE_DIRECTORY_PORT,
         MILEAGE_COMPLIANCE_PORT,
+        ENTITLEMENTS_PORT,
       ],
     };
   }

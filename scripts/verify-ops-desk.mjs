@@ -1,5 +1,5 @@
 /**
- * Verifies the two mileage paths scripts/smoke.mjs structurally cannot.
+ * Verifies the support-desk paths scripts/smoke.mjs structurally cannot.
  *
  *  1. THE LOCK ACTUALLY LOCKING. A reading has to be 30 days old, and a
  *     smoke run that finishes in 40 seconds can never produce one. So
@@ -17,11 +17,15 @@
  *     somebody's odometer — so this mints it on a scratch account, uses
  *     it, and hands it back at the end.
  *
+ *  3. SUPPORT RAISING THE ONE-CAR LIMIT, which needs
+ *     `support.account.entitlements` for the same reason. The smoke
+ *     proves the refusal; only this can prove the way out of it.
+ *
  * Everything it touches is created here and thrown away. It never reads
  * or writes a real account's data.
  *
  * Run from /opt/justgo/justgo-backend with ANON_KEY set:
- *   ANON_KEY=… node scripts/verify-mileage-lock.mjs
+ *   ANON_KEY=… node scripts/verify-ops-desk.mjs
  */
 import { execFileSync } from 'node:child_process';
 
@@ -247,6 +251,80 @@ const reasonless = await call('PATCH', `/v1/admin/vehicles/${carId}/mileage`, {
 });
 say('a correction with no stated reason is refused', reasonless.status === 400,
   `status ${reasonless.status}`);
+
+// ── 3. support lifts the one-car limit ──────────────────────────────
+console.log('\n-- support lifts the one-car limit ----------------------------');
+
+/*
+  The smoke proves the REFUSAL, because no routine run should hold
+  `support.account.entitlements`. What it cannot prove is the way out:
+  that support can raise the limit and the next car then goes through.
+  The desk account minted above already holds the permission.
+*/
+const limited = await makeUser('limited');
+const firstCar = await call('POST', '/v1/vehicles', {
+  token: limited.token,
+  body: { brand: 'Renault', model: 'Clio', year: 2015, resolveTecDoc: false },
+});
+say('the first car goes in', firstCar.status === 201, `status ${firstCar.status}`);
+
+const blocked = await call('POST', '/v1/vehicles', {
+  token: limited.token,
+  body: { brand: 'Peugeot', model: '301', year: 2017, resolveTecDoc: false },
+});
+say('the second is refused while the limit is one',
+  blocked.status === 422 && blocked.data?.error?.code === 'VEHICLE_LIMIT_REACHED',
+  `status ${blocked.status} ${blocked.data?.error?.code}`);
+
+const limitedAccountId = sql(
+  `select id from identity.accounts where email = '${limited.email}'`,
+);
+const raised = await call('PATCH', `/v1/admin/accounts/${limitedAccountId}/vehicle-limit`, {
+  token: desk.token,
+  body: { vehicleLimit: 3, reason: `Fleet of three, confirmed by phone (check ${STAMP})` },
+});
+say('support raises it', raised.status === 200, `status ${raised.status}`);
+
+const nowAllowed = await call('POST', '/v1/vehicles', {
+  token: limited.token,
+  body: { brand: 'Peugeot', model: '301', year: 2017, resolveTecDoc: false },
+});
+say('and the next car goes through, with no deploy and no new token',
+  nowAllowed.status === 201, `status ${nowAllowed.status}`);
+
+/*
+  Lowering it must NOT take cars away. An account over its new limit
+  keeps everything it holds and simply cannot add another.
+*/
+await call('PATCH', `/v1/admin/accounts/${limitedAccountId}/vehicle-limit`, {
+  token: desk.token,
+  body: { vehicleLimit: 1, reason: `Back to one (check ${STAMP})` },
+});
+const kept = await call('GET', '/v1/vehicles', { token: limited.token });
+say('lowering it leaves the cars already owned alone',
+  (kept.data?.items ?? []).length === 2, `${(kept.data?.items ?? []).length} cars`);
+
+const blockedAgain = await call('POST', '/v1/vehicles', {
+  token: limited.token,
+  body: { brand: 'Seat', model: 'Ibiza', year: 2019, resolveTecDoc: false },
+});
+say('but the next one is refused again',
+  blockedAgain.status === 422 && blockedAgain.data?.error?.code === 'VEHICLE_LIMIT_REACHED',
+  `status ${blockedAgain.status}`);
+
+/*
+  `null` is unlimited and is a DIFFERENT state from a high number. It is
+  what staff and demo accounts hold.
+*/
+await call('PATCH', `/v1/admin/accounts/${limitedAccountId}/vehicle-limit`, {
+  token: desk.token,
+  body: { vehicleLimit: null, reason: `Staff account (check ${STAMP})` },
+});
+const unlimited = await call('POST', '/v1/vehicles', {
+  token: limited.token,
+  body: { brand: 'Seat', model: 'Ibiza', year: 2019, resolveTecDoc: false },
+});
+say('null means unlimited, not zero', unlimited.status === 201, `status ${unlimited.status}`);
 
 // ── the scratch permission goes back ────────────────────────────────
 sql(`delete from identity.user_roles where account_id = '${deskAccountId}'

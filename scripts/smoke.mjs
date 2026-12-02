@@ -1857,8 +1857,15 @@ async function main() {
   */
   section('mileage: monotonic, dated, and enforced');
   {
+    /*
+      ITS OWN ACCOUNT, because an account now holds ONE car and `client`
+      already owns the Kia it booked the workshop with. Using a fresh one
+      keeps this section about mileage rather than about the limit, which
+      has its own checks below.
+    */
+    const driver = await makeUser('driverx');
     const car = await call('POST', '/v1/vehicles', {
-      token: client.token,
+      token: driver.token,
       body: { brand: 'Dacia', model: 'Logan', year: 2016, mileageKm: 120000, resolveTecDoc: false },
     });
     const carId = car.data?.id;
@@ -1867,30 +1874,30 @@ async function main() {
       `updatedAt ${car.data?.mileageUpdatedAt} required ${car.data?.mileageUpdateRequired}`);
 
     const up = await call('PATCH', `/v1/vehicles/${carId}/mileage`, {
-      token: client.token, body: { mileageKm: 121500 },
+      token: driver.token, body: { mileageKm: 121500 },
     });
     check('a higher reading is accepted', up.data?.mileageKm === 121500, `status ${up.status}`);
 
     // The app retries with the same value when a confirmation was interrupted.
     const same = await call('PATCH', `/v1/vehicles/${carId}/mileage`, {
-      token: client.token, body: { mileageKm: 121500 },
+      token: driver.token, body: { mileageKm: 121500 },
     });
     check('the same reading again is accepted, because the app retries',
       same.status === 200 && same.data?.mileageKm === 121500, `status ${same.status}`);
 
     const down = await call('PATCH', `/v1/vehicles/${carId}/mileage`, {
-      token: client.token, body: { mileageKm: 90000 },
+      token: driver.token, body: { mileageKm: 90000 },
     });
     check('a LOWER reading is refused with the code the app looks for',
       down.status === 422 && down.data?.error?.code === 'MILEAGE_LOWER',
       `status ${down.status} ${down.data?.error?.code}`);
 
-    const after = await call('GET', `/v1/vehicles/${carId}`, { token: client.token });
+    const after = await call('GET', `/v1/vehicles/${carId}`, { token: driver.token });
     check('and the refusal changed nothing at all', after.data?.mileageKm === 121500
       && after.data?.mileageUpdatedAt === same.data?.mileageUpdatedAt,
       `km ${after.data?.mileageKm}`);
 
-    const history = await call('GET', `/v1/vehicles/${carId}/mileage-history`, { token: client.token });
+    const history = await call('GET', `/v1/vehicles/${carId}/mileage-history`, { token: driver.token });
     const rows = history.data?.items ?? [];
     check('every accepted reading is on the record', rows.length === 2
       && rows.every((r) => r.source === 'client'),
@@ -1914,11 +1921,11 @@ async function main() {
       The lock. Nothing here is overdue yet, so the honest answer is
       "not locked" - and the notification-feeding endpoints answer.
     */
-    const access = await call('GET', '/v1/me/notification-access', { token: client.token });
+    const access = await call('GET', '/v1/me/notification-access', { token: driver.token });
     check('a compliant account is not locked', access.status === 200 && access.data?.locked === false,
       `${JSON.stringify(access.data)}`);
     for (const path of ['/v1/requests?limit=1', '/v1/reservations?limit=1', '/v1/orders?limit=1']) {
-      const res = await call('GET', path, { token: client.token });
+      const res = await call('GET', path, { token: driver.token });
       check(`${path.split('?')[0]} answers while compliant`, res.status === 200, `status ${res.status}`);
     }
 
@@ -1939,11 +1946,104 @@ async function main() {
       A client token must not be able to do it.
     */
     const sneaky = await call('PATCH', `/v1/admin/vehicles/${carId}/mileage`, {
-      token: client.token,
+      token: driver.token,
       body: { mileageKm: 1000, reason: 'I would like my car to look newer' },
     });
     check('an owner cannot reach the support override', sneaky.status === 403,
       `status ${sneaky.status}`);
+  }
+
+  /*
+    THE LISTS A FORM USED TO HARDCODE, and the two rules that used to
+    exist only in an app: consent to the terms, and how many cars an
+    account may hold.
+  */
+  section('reference data, consent, and the one-car limit');
+  {
+    // PUBLIC: a sign-up form draws these before anybody has an account.
+    const countries = await fetch(`${API}/v1/catalogue/countries`);
+    const countryBody = await countries.json();
+    const dz = (countryBody.items ?? []).find((c) => c.code === 'DZ');
+    check('countries are public, so a sign-up form can draw them',
+      countries.status === 200 && Boolean(dz), `HTTP ${countries.status}`);
+    check('and carry the dial code a phone field needs',
+      dz?.dialCode === '213' && dz?.isDefault === true,
+      `dial ${dz?.dialCode} default ${dz?.isDefault}`);
+
+    const wilayas = await fetch(`${API}/v1/catalogue/wilayas`);
+    const wBody = await wilayas.json();
+    const items = wBody.items ?? [];
+    check('all 69 wilayas, numbered as the law numbers them',
+      wilayas.status === 200 && items.length === 69, `${items.length} rows`);
+    check('in legal order, not alphabetical',
+      items[0]?.code === '01' && items[15]?.code === '16' && items[68]?.code === '69',
+      `${items[0]?.code} / ${items[15]?.code} / ${items[68]?.code}`);
+    // Accents survive the whole path: file -> migration -> pg -> JSON.
+    check('with their accents intact',
+      items[15]?.name === 'Alger' && items.some((w) => w.name === 'Béjaïa'),
+      `16 is ${items[15]?.name}`);
+    check('an unknown country is an empty list, not an error', await (async () => {
+      const r = await fetch(`${API}/v1/catalogue/wilayas?country=ZZ`);
+      return r.status === 200 && (await r.json()).items.length === 0;
+    })(), 'ZZ');
+
+    /*
+      CONSENT IS A RECORD, NOT A FLAG. The version comes from the client
+      because only the client knows which document it displayed.
+    */
+    const accepted = await call('POST', '/v1/me/terms', {
+      token: client.token, body: { version: '2026-12-01' },
+    });
+    check('the terms acceptance is recorded against a version',
+      accepted.status === 201 && accepted.data?.version === '2026-12-01'
+        && Boolean(accepted.data?.acceptedAt),
+      `status ${accepted.status}`);
+
+    const again = await call('POST', '/v1/me/terms', {
+      token: client.token, body: { version: '2026-12-01' },
+    });
+    check('re-accepting the same version keeps the original instant',
+      again.data?.acceptedAt === accepted.data?.acceptedAt,
+      `${accepted.data?.acceptedAt} vs ${again.data?.acceptedAt}`);
+
+    const newer = await call('POST', '/v1/me/terms', {
+      token: client.token, body: { version: '2027-01-15' },
+    });
+    const history = await call('GET', '/v1/me/terms', { token: client.token });
+    const versions = (history.data?.items ?? []).map((t) => t.version);
+    check('a new version is added and the old consent still stands',
+      newer.status === 201 && versions.includes('2026-12-01') && versions.includes('2027-01-15'),
+      versions.join(', '));
+
+    const blank = await call('POST', '/v1/me/terms', { token: client.token, body: {} });
+    check('consent without a version is refused', blank.status === 400, `status ${blank.status}`);
+
+    /*
+      ONE CAR PER ACCOUNT. `client` already owns the Kia it booked with,
+      so the next one is refused — with a code the app can act on and the
+      numbers it needs to explain why.
+    */
+    const second = await call('POST', '/v1/vehicles', {
+      token: client.token,
+      body: { brand: 'Renault', model: 'Symbol', year: 2014, resolveTecDoc: false },
+    });
+    check('a second car is refused while the limit is one',
+      second.status === 422 && second.data?.error?.code === 'VEHICLE_LIMIT_REACHED',
+      `status ${second.status} ${second.data?.error?.code}`);
+    check('and the refusal says how many of how many',
+      second.data?.error?.details?.limit === 1 && second.data?.error?.details?.owned === 1,
+      JSON.stringify(second.data?.error?.details));
+
+    const stillThere = await call('GET', '/v1/vehicles', { token: client.token });
+    check('the car they already have is untouched',
+      (stillThere.data?.items ?? []).length === 1, `${(stillThere.data?.items ?? []).length} cars`);
+
+    // Raising it needs support.account.entitlements, which no client holds.
+    const selfRaise = await call('PATCH', `/v1/admin/accounts/${client.accountId}/vehicle-limit`, {
+      token: client.token, body: { vehicleLimit: null, reason: 'I would like more cars' },
+    });
+    check('and an owner cannot raise their own limit', selfRaise.status === 403,
+      `status ${selfRaise.status}`);
   }
 
   section('reclamations');

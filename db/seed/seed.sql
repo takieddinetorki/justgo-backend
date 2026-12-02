@@ -26,7 +26,8 @@ insert into identity.permissions (key) values
   ('reclamation.file'), ('reclamation.respond'),
   ('driver.apply'), ('driver.work'),
   ('listing.publish'), ('listing.contact'), ('listing.bid'),
-  ('platform.admin')
+  ('platform.admin'),
+  ('support.mileage.override'), ('support.account.entitlements')
 on conflict (key) do nothing;
 
 -- role → permission map
@@ -85,7 +86,9 @@ with role_perm(role_key, perm_key) as (
     -- Granted by DriverVerificationReactor, never seeded onto a person.
     ('driver', 'driver.work'), ('driver', 'driver.apply'),
 
-    ('ops_admin', 'platform.admin')
+    ('ops_admin', 'platform.admin'),
+    ('ops_admin', 'support.mileage.override'),
+    ('ops_admin', 'support.account.entitlements')
 )
 insert into identity.role_permissions (role_id, permission_id)
 select r.id, p.id

@@ -45,7 +45,13 @@ describePg('vehicles garage', () => {
   beforeAll(() => {
     pool = new Pool({ connectionString: DATABASE_URL });
     repo = new PgVehiclesRepository(pool);
-    service = new VehiclesService(repo, kTypeCatalogue);
+    /*
+      Unlimited, because this suite is about the garage, not the limit:
+      several of its cases add more than one car to the same account, and
+      a limit of 1 would fail them for a reason unrelated to what they
+      test. The limit has its own spec.
+    */
+    service = new VehiclesService(repo, kTypeCatalogue, { vehicleLimitFor: async () => null });
   });
 
   afterAll(async () => {

@@ -94,6 +94,12 @@ const createSchema = z
   })
   .strict();
 
+/** A boolean as a query string actually arrives: `true` or `false`. */
+const flag = z
+  .enum(['true', 'false'])
+  .transform((v) => v === 'true')
+  .optional();
+
 const browseSchema = z.object({
   brand: z.string().max(80).optional(),
   model: z.string().max(80).optional(),
@@ -106,7 +112,20 @@ const browseSchema = z.object({
   city: z.string().max(120).optional(),
   minYear: z.coerce.number().int().min(1900).max(2100).optional(),
   maxMileageKm: z.coerce.number().int().nonnegative().optional(),
-  acceptsOffers: z.coerce.boolean().optional(),
+  /*
+    NOT `z.coerce.boolean()`. Coercion runs `Boolean(value)` over the raw
+    query string, and every non-empty string is truthy — so
+    `?acceptsOffers=false` parsed as TRUE and returned exactly the
+    listings the caller asked to exclude. A query-string flag has two
+    spellings and both have to be read.
+  */
+  acceptsOffers: flag,
+  /*
+    Both of these narrow to BUSINESS sellers, because a private
+    individual has no verification and no rating to filter on.
+  */
+  verifiedOnly: flag,
+  minSellerRating: z.coerce.number().min(1).max(5).optional(),
   limit: z.coerce.number().int().positive().max(200).optional(),
 });
 

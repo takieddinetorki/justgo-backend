@@ -2,6 +2,7 @@ import { Pool } from 'pg';
 import { asId, type AccountId, type Uuid } from '@justgo/kernel';
 import { makeEvent, PgOutboxStore } from '@justgo/events';
 import { Account } from '../domain/account';
+import type { TermsAcceptanceDTO } from '../contract/dto';
 import { ACCOUNT_ANONYMISED, ROLE_ASSIGNED, USER_REGISTERED } from '../contract/events';
 
 interface AccountRow {
@@ -386,5 +387,81 @@ export class PgIdentityRepository {
       [accountId],
     );
     return res.rows.map((r) => r.key);
+  }
+
+  /**
+   * Record that this account accepted a version of the terms.
+   *
+   * Idempotent per version: accepting the same one twice keeps the
+   * FIRST timestamp, because that is when they actually agreed. A
+   * later version adds a row and leaves the earlier consent standing.
+   */
+  async acceptTerms(input: {
+    accountId: AccountId;
+    version: string;
+    userAgent?: string | null;
+  }): Promise<TermsAcceptanceDTO> {
+    const res = await this.pool.query<{
+      version: string;
+      accepted_at: Date;
+    }>(
+      `insert into identity.terms_acceptances (account_id, version, user_agent)
+       values ($1, $2, $3)
+       on conflict (account_id, version) do update set version = excluded.version
+       returning version, accepted_at`,
+      [input.accountId, input.version, input.userAgent ?? null],
+    );
+    const row = res.rows[0];
+    return { version: row.version, acceptedAt: row.accepted_at.toISOString() };
+  }
+
+  /** Every version this account has accepted, newest first. */
+  async termsAccepted(accountId: AccountId): Promise<TermsAcceptanceDTO[]> {
+    const res = await this.pool.query<{ version: string; accepted_at: Date }>(
+      `select version, accepted_at from identity.terms_acceptances
+        where account_id = $1 order by accepted_at desc`,
+      [accountId],
+    );
+    return res.rows.map((r) => ({
+      version: r.version,
+      acceptedAt: r.accepted_at.toISOString(),
+    }));
+  }
+
+  /**
+   * How many vehicles this account may own. `null` = unlimited.
+   *
+   * A missing account answers 0 rather than null: an unknown caller is
+   * not entitled to unlimited anything, and failing open here would be
+   * the whole point of the limit undone.
+   */
+  /**
+   * Set the ceiling. Returns the account so the caller sees the result
+   * rather than having to read it back.
+   *
+   * Does NOT touch the vehicles the account already owns: lowering a
+   * limit stops the NEXT car and leaves the rest standing. Taking
+   * somebody's cars away because a plan changed is not something an
+   * entitlement write should ever do by itself.
+   */
+  async setVehicleLimit(
+    accountId: AccountId,
+    vehicleLimit: number | null,
+  ): Promise<Account | null> {
+    const updated = await this.pool.query(
+      `update identity.accounts set vehicle_limit = $2 where id = $1`,
+      [accountId, vehicleLimit],
+    );
+    if (updated.rowCount === 0) return null;
+    return this.findById(accountId);
+  }
+
+  async vehicleLimit(accountId: AccountId): Promise<number | null> {
+    const res = await this.pool.query<{ vehicle_limit: number | null }>(
+      `select vehicle_limit from identity.accounts where id = $1`,
+      [accountId],
+    );
+    if (res.rows.length === 0) return 0;
+    return res.rows[0].vehicle_limit;
   }
 }

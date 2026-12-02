@@ -5,6 +5,7 @@ import { MarketplaceService, MARKETPLACE_REPOSITORY } from './application/market
 import { PgMarketplaceRepository } from './infra/pg-marketplace.repository';
 import { MarketplaceController } from './marketplace.controller';
 import { BidsController } from './bids.controller';
+import { SellerStandingReactor } from './application/seller-standing.reactor';
 
 /** Owns the `marketplace` schema — used-car listings + buyer contact (§7). */
 @Module({
@@ -20,6 +21,7 @@ import { BidsController } from './bids.controller';
     },
     { provide: MARKETPLACE_PORT, useClass: MarketplaceService },
     MarketplaceService,
+    SellerStandingReactor,
   ],
   exports: [MARKETPLACE_PORT],
 })

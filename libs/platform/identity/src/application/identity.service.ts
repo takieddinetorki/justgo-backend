@@ -1,6 +1,11 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { BusinessRuleError, NotFoundError, type AccountId, type Uuid } from '@justgo/kernel';
-import type { AccountDTO, ProfilePatchDTO, SupplierScopeDTO } from '../contract/dto';
+import type {
+  AccountDTO,
+  ProfilePatchDTO,
+  SupplierScopeDTO,
+  TermsAcceptanceDTO,
+} from '../contract/dto';
 import type { IdentityPort } from '../contract/identity.port';
 import { Account } from '../domain/account';
 import { PgIdentityRepository } from '../infra/pg-identity.repository';
@@ -40,6 +45,8 @@ export function accountToDTO(account: Account): AccountDTO {
 /** Use-cases are thin (§17.1); domain rules live on Account. */
 @Injectable()
 export class IdentityService implements IdentityPort {
+  private readonly logger = new Logger(IdentityService.name);
+
   constructor(@Inject(IDENTITY_REPOSITORY) private readonly repo: PgIdentityRepository) {}
 
   async ensureAccount(
@@ -73,6 +80,44 @@ export class IdentityService implements IdentityPort {
   async getById(accountId: AccountId): Promise<AccountDTO | null> {
     const account = await this.repo.findById(accountId);
     return account ? accountToDTO(account) : null;
+  }
+
+  acceptTerms(input: {
+    accountId: AccountId;
+    version: string;
+    userAgent?: string | null;
+  }): Promise<TermsAcceptanceDTO> {
+    return this.repo.acceptTerms(input);
+  }
+
+  termsAccepted(accountId: AccountId): Promise<TermsAcceptanceDTO[]> {
+    return this.repo.termsAccepted(accountId);
+  }
+
+  vehicleLimit(accountId: AccountId): Promise<number | null> {
+    return this.repo.vehicleLimit(accountId);
+  }
+
+  async setVehicleLimit(input: {
+    accountId: AccountId;
+    vehicleLimit: number | null;
+    actorAccountId: AccountId;
+    reason: string;
+  }): Promise<AccountDTO> {
+    /*
+      The reason is logged, not stored. It is enough to answer "who
+      raised this and why" from the logs, and a column nobody reads is
+      worse than a line somebody can grep. If this ever needs to be
+      auditable in the product, it becomes a table like
+      vehicles.mileage_history did.
+    */
+    this.logger.log(
+      `vehicle limit for ${input.accountId} -> ${input.vehicleLimit ?? 'unlimited'} ` +
+        `by ${input.actorAccountId}: ${input.reason}`,
+    );
+    const account = await this.repo.setVehicleLimit(input.accountId, input.vehicleLimit);
+    if (!account) throw new NotFoundError('Account', input.accountId);
+    return accountToDTO(account);
   }
 
   async updateProfile(accountId: AccountId, patch: ProfilePatchDTO): Promise<AccountDTO> {
